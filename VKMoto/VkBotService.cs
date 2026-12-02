@@ -3,15 +3,9 @@ using System.Text.Json;
 using VkNet;
 using VkNet.Enums.StringEnums;
 using VkNet.Model;
-public class VkBotService : BackgroundService
+
+public class VkBotService(RadioService radio, IOptions<VkBotOptions> options) : BackgroundService
 {
-    private readonly VkBotOptions _options;
-
-    public VkBotService(IOptions<VkBotOptions> options)
-    {
-        _options = options.Value;
-    }
-
     // =========================================================================
     // 2. КОДЫ КНОПОК MOTOROLA GM360 / CDM1550 (шина BUS+)
     // =========================================================================
@@ -28,22 +22,19 @@ public class VkBotService : BackgroundService
         ["p2"] = 0x09,
         ["p3"] = 0x0a
     };
-    private VkApi? _api;
+    private VkApi? api = new();
     private string _currentScreen = "Ожидание данных от GM360...";
     private string _lastStatusInfo = "Готов к работе";
     private CancellationTokenSource? _screenDebounceCts;
     private bool _isTxActive = false;
     private long? _lastPanelMessageId = null;
     private CancellationTokenSource? _pttSafetyCts;
-    private readonly Lock _serialLock = new();
+    private Indicators _indicators = new ();
 
-    public void OnRadioDisplayUpdated(string newScreenText)
+    public void OnRadioDisplayUpdated(string newScreenText, Indicators indicators)
     {
-        // Если текст на экране фактически не изменился — не дёргаем VK API лишний раз
-        if (_currentScreen == newScreenText)
-            return;
-
         _currentScreen = newScreenText;
+        _indicators = indicators;
 
         // Отменяем предыдущий запланированный апдейт (дебаунсинг 250 мс)
         _screenDebounceCts?.Cancel();
@@ -71,14 +62,14 @@ public class VkBotService : BackgroundService
     {
         _lastStatusInfo = statusInfo;
 
-        if (_api == null || !_lastPanelMessageId.HasValue)
+        if (api == null || !_lastPanelMessageId.HasValue)
             return;
 
-        long targetUserId = _options.AllowedUsers[0]; // Ваш ID из белого списка
+        long targetUserId = options.Value.AllowedUsers[0]; // Ваш ID из белого списка
 
         try
         {
-            await _api.Messages.EditAsync(new MessageEditParams
+            await api.Messages.EditAsync(new MessageEditParams
             {
                 PeerId = targetUserId,
                 ConversationMessageId = _lastPanelMessageId.Value,
@@ -94,8 +85,7 @@ public class VkBotService : BackgroundService
     }
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var api = new VkApi();
-        await api.AuthorizeAsync(new ApiAuthParams { AccessToken = _options.Token }, stoppingToken);
+        await api.AuthorizeAsync(new ApiAuthParams { AccessToken = options.Value.Token }, stoppingToken);
 
         Console.WriteLine("[VK Bot] Авторизация успешна. Запуск LongPoll...");
 
@@ -103,7 +93,7 @@ public class VkBotService : BackgroundService
         {
             try
             {
-                var s = await api.Groups.GetLongPollServerAsync(_options.GroupId, stoppingToken);
+                var s = await api.Groups.GetLongPollServerAsync(options.Value.GroupId, stoppingToken);
 
                 while (!stoppingToken.IsCancellationRequested)
                 {
@@ -123,14 +113,14 @@ public class VkBotService : BackgroundService
                         if (update.Instance is MessageNew msgNew)
                         {
                             var userId = msgNew.Message.FromId ?? 0;
-                            if (!_options.AllowedUsers.Contains(userId)) continue;
+                            if (!options.Value.AllowedUsers.Contains(userId)) continue;
 
                             await SendNewControlPanelAsync(api, userId, stoppingToken);
                         }
                         else if (update.Instance is MessageEvent msgEvent)
                         {
                             var userId = msgEvent.UserId ?? 0;
-                            if (!_options.AllowedUsers.Contains(userId)) continue;
+                            if (!options.Value.AllowedUsers.Contains(userId)) continue;
 
                             // Гасим спиннер загрузки на нажатой кнопке в ВК
                             await api.Messages.SendMessageEventAnswerAsync(
@@ -193,7 +183,7 @@ public class VkBotService : BackgroundService
             RandomId = Random.Shared.NextInt64()
         }, ct);
 
-        string screen = "Z1 CH01 SATCOM"; // TODO: Подставьте текст дисплея из MotoRoller
+        string screen = "NO DATA";
         string text = FormatPanelText("Пульт активирован", screen);
 
         var sent = await api.Messages.SendToUserIdsAsync(new MessagesSendParams
@@ -220,31 +210,20 @@ public class VkBotService : BackgroundService
 
             if (_isTxActive)
             {
-                lock (_serialLock)
-                {
-                    // TODO: _radio.PressButton(_buttons["ptt"]);
-                }
-                // Передаём точный ID сообщения прямо в таймер!
+                await radio.ClickButtonAsync(_buttons["ptt"]);
                 StartPttSafetyTimer(api, userId, _lastPanelMessageId);
                 statusLine = "🔴 ПЕРЕДАЧА ВКЛЮЧЕНА (автосброс 30 сек)";
             }
             else
             {
                 StopPttSafetyTimer();
-                lock (_serialLock)
-                {
-                    // TODO: _radio.ReleaseButton(_buttons["ptt"]);
-                }
+                await radio.ReleaseButtonAsync(_buttons["ptt"]);
                 statusLine = "🟢 Передача выключена (RX)";
             }
         }
         else if (_buttons.TryGetValue(cmd, out byte buttonCode))
         {
-            lock (_serialLock)
-            {
-                // TODO: _radio.ClickButton(buttonCode);
-            }
-
+            await radio.ClickButtonAsync(buttonCode);
             await Task.Delay(200, ct);
             statusLine = $"Нажато: [{cmd.ToUpper()}]";
         }
@@ -253,7 +232,7 @@ public class VkBotService : BackgroundService
             statusLine = "Готов к работе";
         }
 
-        string screen = "Z1 CH01 SATCOM"; // TODO: Подставьте реальный текст экрана из MotoRoller
+        string screen = "NO DATA";
         string updatedText = FormatPanelText(statusLine, screen);
 
         long? targetMsgId = convMsgId ?? _lastPanelMessageId;
@@ -282,8 +261,12 @@ public class VkBotService : BackgroundService
     private string FormatPanelText(string actionInfo, string displayText)
     {
         string mode = _isTxActive ? "🔴 TX (ПЕРЕДАЧА)" : "🟢 RX (ПРИЁМ)";
-        return $"📡 Motorola GM360\n" +
-               $"📟 Экран: [ {displayText} ]\n" +
+        var ant = _indicators.Antenna ? "📡" : " ";
+        var L = _indicators.LowPower ? "L" : "";
+        var H = _indicators.HighPower ? "H" : "";
+        var spk = _indicators.Monitor ? "🔈" : "";
+        return $"{ant} {L} {H} {spk}\n" +
+               $"📟 [{displayText}]\n" +
                $"Режим: {mode}\n" +
                $"Статус: {actionInfo}";
     }
@@ -362,10 +345,8 @@ public class VkBotService : BackgroundService
                 if (_isTxActive && !token.IsCancellationRequested)
                 {
                     _isTxActive = false;
-                    lock (_serialLock)
-                    {
-                        // TODO: _radio.ReleaseButton(_buttons["ptt"]);
-                    }
+
+                    await radio.ReleaseButtonAsync(_buttons["ptt"]);
 
                     string screen = "Z1 CH01 SATCOM"; // TODO: Подставьте реальный экран
                     string text = FormatPanelText("⚠️ PTT сброшен по таймеру (30 сек)", screen);
