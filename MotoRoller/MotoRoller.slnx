@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="../VKMoto/VKMoto.csproj" />
+  <Project Path="MotoRoller.csproj" />
+</Solution>
