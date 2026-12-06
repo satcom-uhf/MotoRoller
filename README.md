@@ -1,3 +1,5 @@
+UPD: проект видоизменился и переехал сюда https://github.com/satcom-uhf/VKRoller
+
 # MotoRoller: Motorola GM remote control
 
 MotoRoller - кроссплатформенный веб-сервер с открытым исходным кодом, созданный силами сообщества Satcom Pirates.
